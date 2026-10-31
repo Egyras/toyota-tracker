@@ -119,7 +119,14 @@ pipeline {
                     #
                     # tmpfs needs mode=1777: Docker's default is root-owned, and
                     # pwuser must be able to write both /tmp and its HOME or
-                    # Chromium will not start. /tmp is deliberately NOT noexec —
+                    # Chromium will not start.
+                    #
+                    # No --ipc=host: it shared the HOST's IPC namespace (SysV
+                    # shm, semaphores, message queues) with the one container
+                    # built to be the least trusted. Chromium does not need it —
+                    # --disable-dev-shm-usage already keeps shared memory in /tmp.
+                    #
+                    # /tmp is deliberately NOT noexec —
                     # with --disable-dev-shm-usage Chromium maps shared memory
                     # there, and noexec breaks it in ways that are hard to read
                     # from the logs.
@@ -127,7 +134,6 @@ pipeline {
                         --name    toyota-scraper \
                         --restart unless-stopped \
                         --init \
-                        --ipc=host \
                         --network toyota-egress \
                         --user    pwuser \
                         --cap-drop=ALL \

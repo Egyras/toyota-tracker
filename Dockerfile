@@ -11,13 +11,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libasound2t64 libx11-6 libxcb1 libxext6 \
     && rm -rf /var/lib/apt/lists/*
 
-# Fetch the Toyota API script
+# Fetch the Toyota API script — PINNED to a reviewed commit. toyota.py handles
+# every user's My Toyota password, and Jenkins rebuilds on every push, so
+# tracking the upstream HEAD meant any change there (or a compromise of that
+# account) shipped straight into production. To upgrade: review the upstream
+# diff, then bump TOYOTA_PY_COMMIT.
+ARG TOYOTA_PY_COMMIT=b8ba341a57d2f1a5198c335268429c640d2e4134
 RUN git clone https://github.com/rmudingay/toyota.git /tmp/toyota \
+    && git -C /tmp/toyota checkout --quiet "${TOYOTA_PY_COMMIT}" \
     && cp /tmp/toyota/toyota.py /app/toyota.py \
     && rm -rf /tmp/toyota
 
-# Install Python dependencies (no playwright here - using Node version)
-RUN pip install --no-cache-dir requests flask
+# Install Python dependencies (no playwright here - using Node version).
+# Pinned for the same reason as toyota.py above.
+RUN pip install --no-cache-dir requests==2.34.2 flask==3.1.3
 
 # Install Node Playwright locally in /app so require('playwright') works
 WORKDIR /app
@@ -27,11 +34,15 @@ WORKDIR /app
 # that Chromium can enable its sandbox, and it must be able to find the binaries.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
+# playwright-extra and its stealth plugin used to be installed here too, but
+# detect_vessel.js only ever requires "playwright" — they were unused code with
+# install-time scripts, i.e. pure supply-chain exposure. Removed.
+#
 # leaflet is vendored (not pulled from a CDN at runtime) so the page's
 # Content-Security-Policy can forbid third-party script origins outright.
 # Served by the /vendor/leaflet route in web.py.
 RUN npm init -y \
-    && npm install playwright playwright-extra playwright-extra-plugin-stealth leaflet@1.9.4 \
+    && npm install --save-exact playwright@1.64.1 leaflet@1.9.4 \
     && npx playwright install chromium \
     && npx playwright install-deps chromium
 

@@ -12,18 +12,44 @@ app = Flask(__name__)
 # Writes to /data/access.log (same volume as the DB).
 ACCESS_LOG = os.environ.get("ACCESS_LOG", "/data/access.log")
 
+
+def _clf_escape(value, limit=2048):
+    """Make a request-controlled value safe to put inside a CLF quoted field.
+
+    Flask percent-decodes the path, so "%0a" in a URL arrives here as a real
+    newline. Written raw, one request could append a forged log line blaming
+    any IP it liked — and CrowdSec reads this file and bans whatever it finds.
+    A bare '"' likewise let a client end the quoted field early and make its
+    own line unparseable, i.e. invisible to CrowdSec. Escape the way nginx does
+    (\\xHH) so every request is exactly one well-formed line.
+    """
+    out = []
+    for ch in str(value)[:limit]:
+        o = ord(ch)
+        if ch in '"\\' or o < 0x20 or o == 0x7f:
+            out.append("\\x%02X" % o)
+        elif o > 0x7e:
+            out.append(ch.encode("unicode_escape").decode("ascii"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 @app.after_request
 def _log_access(response):
     if request.path.startswith("/static") or request.path == "/favicon.ico":
         return response
-    ip = request.headers.get("CF-Connecting-IP") or request.remote_addr
+    # Same trust rules as the rate limiter: a forwarded-IP header only counts
+    # when it came from the proxy, and it must actually be an IP address.
+    ip = client_ip()
     now = datetime.utcnow().strftime("%d/%b/%Y:%H:%M:%S +0000")
     line = (
         f'{ip} - - [{now}] '
-        f'"{request.method} {request.full_path.rstrip("?")} {request.environ.get("SERVER_PROTOCOL","HTTP/1.1")}" '
+        f'"{_clf_escape(request.method, 16)} {_clf_escape(request.full_path.rstrip("?"))} '
+        f'{_clf_escape(request.environ.get("SERVER_PROTOCOL", "HTTP/1.1"), 16)}" '
         f'{response.status_code} {response.content_length or 0} '
-        f'"{request.referrer or "-"}" '
-        f'"{request.user_agent.string or "-"}"\n'
+        f'"{_clf_escape(request.referrer or "-")}" '
+        f'"{_clf_escape(request.user_agent.string or "-", 512)}"\n'
     )
     try:
         with open(ACCESS_LOG, "a") as f:
@@ -127,26 +153,73 @@ _rate_lock    = threading.Lock()
 _rate_hits    = defaultdict(deque)   # client key -> deque of request timestamps
 
 
+import ipaddress
+
+# Peers allowed to tell us the real client IP via CF-Connecting-IP /
+# X-Forwarded-For. The port is published on the LAN (192.168.8.211:8889), so
+# anything there could previously send a forged header and get a fresh rate-
+# limit bucket per request — unlimited password guessing against Toyota through
+# this app — and pick the IP written to the access log. Default: loopback and
+# Docker bridge ranges, which is where cloudflared connects from when it runs
+# as a container on the same host. Set TRUSTED_PROXIES to cloudflared's actual
+# source address if it connects from elsewhere (the startup log and the
+# "[proxy] ignoring" warning show what remote_addr really is).
+TRUSTED_PROXIES = []
+for _cidr in os.environ.get("TRUSTED_PROXIES", "127.0.0.0/8,::1/128,172.16.0.0/12").split(","):
+    _cidr = _cidr.strip()
+    if _cidr:
+        try:
+            TRUSTED_PROXIES.append(ipaddress.ip_network(_cidr, strict=False))
+        except ValueError:
+            print(f"[config] ignoring bad TRUSTED_PROXIES entry {_cidr!r}", file=sys.stderr)
+
+_untrusted_warned = set()
+
+
+def _valid_ip(value):
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
+        return None
+
+
+def _peer_is_trusted_proxy():
+    peer = _valid_ip(request.remote_addr)
+    if not peer:
+        return False
+    addr = ipaddress.ip_address(peer)
+    return any(addr in net for net in TRUSTED_PROXIES)
+
+
+def client_ip():
+    """The caller's IP: the proxy-reported one only when the direct peer is a
+    trusted proxy AND the header holds a real IP address; otherwise the peer."""
+    peer = request.remote_addr or "unknown"
+    if not BEHIND_TRUSTED_PROXY:
+        return peer
+    hdr = request.headers.get("CF-Connecting-IP") or \
+          request.headers.get("X-Forwarded-For", "").split(",")[0]
+    if not hdr:
+        return peer
+    if not _peer_is_trusted_proxy():
+        if peer not in _untrusted_warned and len(_untrusted_warned) < 256:
+            _untrusted_warned.add(peer)
+            print(f"[proxy] ignoring forwarded-IP header from untrusted peer {peer} "
+                  f"(add it to TRUSTED_PROXIES if this is cloudflared)", file=sys.stderr)
+        return peer
+    return _valid_ip(hdr) or peer
+
+
 def client_key():
     """Best-effort caller identity for rate limiting.
 
     Production sits behind a Cloudflare tunnel, so request.remote_addr is the
     tunnel's address and is identical for every visitor — limiting on it alone
-    would throttle all users as if they were one. CF-Connecting-IP is set by
-    Cloudflare and cannot be forged by the client when the origin is only
-    reachable through the tunnel.
-
-    A caller who reaches the origin directly could spoof these headers, which is
-    why the global semaphore above, not this function, is the real ceiling.
+    would throttle all users as if they were one. So the forwarded header is
+    used, but only from a TRUSTED_PROXIES peer (see client_ip). The global
+    semaphore above remains the hard ceiling either way.
     """
-    if BEHIND_TRUSTED_PROXY:
-        cf = request.headers.get("CF-Connecting-IP")
-        if cf:
-            return cf.strip()
-        xff = request.headers.get("X-Forwarded-For", "")
-        if xff:
-            return xff.split(",")[0].strip()
-    return request.remote_addr or "unknown"
+    return client_ip()
 
 
 def rate_limited(max_hits, per_seconds):
@@ -483,13 +556,9 @@ def get_vessel_position(mmsi: str, order_dest_country: str = None,
         except Exception as e:
             print(f"[vessel pos scraper] {e}", file=sys.stderr)
 
-    # Fallback: aisstream.io (free, terrestrial)
-    try:
-        pos = asyncio.run(_fetch_vessel_position(mmsi))
-        if pos:
-            return pos
-    except Exception:
-        pass
+    # (An aisstream.io fallback used to be called here, but neither asyncio nor
+    # _fetch_vessel_position existed, so it always raised and was swallowed.
+    # Removed rather than left looking like a working code path.)
 
     # Last resort: DataDocked (satellite, uses credits) — never implemented.
     # This used to `return _fetch_datadocked(mmsi)`, a function that does not
@@ -2873,8 +2942,9 @@ TRACKER_PAGE = BASE + """
       return;
     }
     // Use date-based detection
-    var url = '/api/vessel-detect/'+orderHash+'?depart_date='+date+'&leg='+leg;
-    fetch(url).then(function(r){
+    var url = '/api/vessel-detect/'+orderHash+'?leg='+encodeURIComponent(leg);
+    fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+                body: JSON.stringify({depart_date: date})}).then(function(r){
       if(r.status===409) return r.json().then(function(e){ throw e; });
       return r.json();
     }).then(d=>{
@@ -4452,7 +4522,13 @@ def index():
                 orders.append(details)
 
         except Exception as e:
-            error = str(e)
+            # Raw exception text can carry internal paths, Toyota API response
+            # bodies or library internals; log it, show the user something plain.
+            import traceback
+            print(f"[index] order fetch failed: {type(e).__name__}: {e}", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            error = ("Could not load your orders. Check your My Toyota email and "
+                     "password, or try again in a few minutes.")
 
     resp = app.make_response(
         render_template_string(TRACKER_PAGE,
@@ -4532,13 +4608,35 @@ def enrich_with_route(db, resp, order_hash, leg):
     return resp
 
 
+def _known_order_hash(order_hash):
+    """True only for a well-formed hash of an order that has logged in here.
+
+    Without this any string was accepted: an anonymous GET could write
+    vessel_overrides rows for made-up hashes, and for feeder legs an unknown
+    hash fell back to today's date and launched Chromium — enough to keep both
+    scraper slots busy for everyone.
+    """
+    if len(order_hash) != 16 or any(c not in "0123456789abcdef" for c in order_hash):
+        return False
+    return get_db().execute(
+        "SELECT 1 FROM checks WHERE order_hash=? LIMIT 1", (order_hash,)
+    ).fetchone() is not None
+
+
 @app.route("/api/vessel-detect/<order_hash>", methods=["GET", "POST"])
 @rate_limited(max_hits=20, per_seconds=60)
 def api_vessel_detect(order_hash):
+    if not _known_order_hash(order_hash):
+        return jsonify(error="unknown order"), 404
     db = get_db()
-    body = request.get_json(silent=True) or {}
-    depart_date_override = request.args.get('depart_date') or body.get('depart_date')
-    mmsi_override        = request.args.get('mmsi')        or body.get('mmsi')
+    # Overrides are writes, so they are accepted only as a JSON POST body —
+    # never from the query string. A plain link or <img> can't send one, and a
+    # cross-site JSON POST needs a CORS preflight we never grant.
+    body = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+    if not isinstance(body, dict):
+        body = {}
+    depart_date_override = body.get('depart_date')
+    mmsi_override        = body.get('mmsi')
     leg_override         = request.args.get('leg', 'nagoya')
 
     # Validate at the boundary. All three are forwarded to detect_vessel.js and
@@ -4980,7 +5078,10 @@ def api_vessel_detect(order_hash):
     return jsonify(enrich_with_route(db, {k: v for k, v in vessel.items() if not k.startswith("_")}, order_hash, leg_override))
 
 @app.route("/api/vessel-overrides/<order_hash>")
+@rate_limited(max_hits=60, per_seconds=60)
 def api_vessel_overrides(order_hash):
+    if not _known_order_hash(order_hash):
+        return jsonify({})
     db = get_db()
     rows = db.execute("""
         SELECT leg, depart_date, mmsi, detected_mmsi, detected_name, detected_at, source
@@ -4999,8 +5100,11 @@ def api_vessel_overrides(order_hash):
     return jsonify(result)
 
 @app.route("/api/status-history/<order_hash>")
+@rate_limited(max_hits=60, per_seconds=60)
 def api_status_history(order_hash):
     """Return chronological status changes and delivery state transitions."""
+    if not _known_order_hash(order_hash):
+        return jsonify(timeline=[], steps=[])
     db = get_db()
     # Status changes from checks table — each row is a login snapshot
     rows = db.execute("""
