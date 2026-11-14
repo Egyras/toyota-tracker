@@ -2159,6 +2159,12 @@ a:hover{color:var(--red);}
       Statistics
       <span class="nav-pill" id="nav-order-count"></span>
     </a>
+    <a href="/ev" class="nav-link {% if request.path == '/ev' %}active{% endif %}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+      </svg>
+      Your EV stats
+    </a>
     {% if username %}
     <div class="nav-divider"></div>
     <div id="nav-auto-check" style="display:none;align-items:center;gap:6px;
@@ -4543,6 +4549,365 @@ def index():
                             request.headers.get("X-Forwarded-Proto") == "https"),
                     max_age=60 * 60 * 12, path="/")
     return resp
+
+# ── Your EV stats (/ev) ───────────────────────────────────────────────────────
+# Charging history of a delivered car, straight from Toyota: the home wallbox
+# sessions and, when the account has any, public charging sessions.
+#
+# Self-contained on purpose. Nothing above this block was changed for it and it
+# touches neither the database nor the order-tracking code, so a failure here
+# can only ever break this one page. All Toyota access lives in ev_stats.py,
+# which sends GET requests only (read-only, and it never wakes the car).
+# Nothing is stored: the data is fetched, rendered and forgotten.
+EV_PAGE = BASE + """
+<style>
+.ev-bars{display:grid;grid-template-columns:auto 1fr auto;gap:8px 12px;align-items:center;font-size:13px;}
+.ev-bars .m{color:var(--muted);white-space:nowrap;}
+.ev-bars .t{height:10px;background:var(--surface2);border-radius:4px;overflow:hidden;}
+.ev-bars .f{height:100%;background:var(--blue);border-radius:4px;min-width:2px;}
+.ev-bars .v{color:var(--text-strong);white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right;}
+.ev-bars .v small{color:var(--muted);font-size:11px;margin-left:6px;}
+.ev-note{font-size:12px;color:var(--muted);line-height:1.6;margin-top:.9rem;}
+.ev-scroll{overflow-x:auto;}
+.ev-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
+</style>
+<div class="container">
+{% if not ev %}
+  <div class="login-wrap">
+    <h1>Your EV stats</h1>
+    <p class="sub">Charging history of your delivered car: every session from your Toyota
+       wallbox, plus public charging if your account has any.</p>
+
+    {% if error %}
+    <div class="alert" style="margin-bottom:1rem;">⚠ {{ error }}</div>
+    {% endif %}
+
+    <div class="card">
+      <form method="POST" action="/ev" id="ev-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="tz" id="ev-tz" value="">
+        <div class="form-group">
+          <label>Email address</label>
+          <input type="email" name="username" id="ev-email" placeholder="your@email.com" required>
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" name="password" id="ev-password" required>
+        </div>
+        <button type="submit" class="btn" id="ev-submit">Show my charging history →</button>
+        <div class="credentials-note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="8" x2="12" y2="12"/>
+            <line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+          <span>Use your <strong>My Toyota</strong> credentials, the same as in the MyToyota app</span>
+        </div>
+      </form>
+      <script>
+      (function(){
+        try{
+          document.getElementById('ev-tz').value =
+            Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+        }catch(e){}
+        var form = document.getElementById('ev-form');
+        form.addEventListener('submit', function(){
+          var b = document.getElementById('ev-submit');
+          b.disabled = true; b.textContent = 'Asking Toyota…';
+        });
+        var email = null, pass = null;
+        try{
+          email = sessionStorage.getItem('tr_email');
+          pass  = sessionStorage.getItem('tr_pass');
+        }catch(e){}
+        if(email) document.getElementById('ev-email').value = email;
+        {% if auto_submit %}
+        // Already signed in on the Tracker tab in this browser tab: reuse it once.
+        // Not repeated after an error, so a wrong password cannot loop.
+        if(email && pass){
+          document.getElementById('ev-password').value = pass;
+          document.getElementById('ev-submit').disabled = true;
+          document.getElementById('ev-submit').textContent = 'Asking Toyota…';
+          form.submit();
+        }
+        {% endif %}
+      })();
+      </script>
+    </div>
+
+    <div class="privacy">
+      <div class="privacy-title">🔒 What this page does</div>
+      <p>Your email and password are sent to this server, which signs in to Toyota at
+         <code>b2c-login.toyota-europe.com</code> the way the MyToyota app does and reads
+         your charging history. It only reads: it cannot change anything on the car, the
+         wallbox or your account, and it does not wake the car.</p>
+      <p>Nothing from this page is stored. The charging history is fetched, shown to you
+         and forgotten; it is not written to the database or to a log.</p>
+      <p>Accounts with two-step verification cannot sign in here.</p>
+    </div>
+  </div>
+
+{% else %}
+  <div style="display:flex;align-items:baseline;justify-content:space-between;
+              flex-wrap:wrap;gap:.5rem;margin-bottom:1.25rem;">
+    <div style="font-size:20px;font-weight:600;">Your EV stats</div>
+    <div style="font-size:12px;color:var(--muted);">From Toyota · times in {{ ev.tz }}</div>
+  </div>
+
+  {# ── Home wallbox ── #}
+  {% if ev.home_error %}
+  <div class="card">
+    <div class="card-title">Home charging</div>
+    <p style="font-size:13px;color:var(--muted);">No Toyota wallbox history could be read for
+       this account. Either no Toyota wallbox is linked to it, or Toyota did not answer;
+       try again in a few minutes.</p>
+  </div>
+  {% elif not ev.home.sessions %}
+  <div class="card">
+    <div class="card-title">Home charging</div>
+    <p style="font-size:13px;color:var(--muted);">
+      {% if ev.home.boxes %}Your wallbox is linked, but Toyota has no charging sessions with
+      energy for it yet.{% else %}No Toyota wallbox is linked to this account.{% endif %}</p>
+  </div>
+  {% else %}
+  <div class="stat-grid">
+    <div class="stat-card"><div class="stat-num">{{ ev.home.total_kwh }}</div>
+      <div class="stat-lbl">kWh charged at home</div></div>
+    <div class="stat-card"><div class="stat-num">{{ ev.home.count }}</div>
+      <div class="stat-lbl">Home charges</div></div>
+    <div class="stat-card"><div class="stat-num">{{ ev.home.avg_kwh }}</div>
+      <div class="stat-lbl">kWh per charge</div></div>
+    <div class="stat-card"><div class="stat-num">{{ ev.home.last_kwh }}</div>
+      <div class="stat-lbl">kWh last charge · {{ ev.home.last_day }}</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Home charging by month</div>
+    <div class="ev-bars">
+      {% for m in ev.home.months %}
+      <div class="m">{{ m.label }}</div>
+      <div class="t"><div class="f" style="width:{{ m.pct }}%;"></div></div>
+      <div class="v">{{ m.kwh }} kWh<small>{{ m.count }} charge{{ '' if m.count == 1 else 's' }}</small></div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Home charging sessions</div>
+    <div class="ev-scroll">
+    <table class="data-table">
+      <thead><tr>
+        <th>Date</th><th>Plugged in</th><th>Unplugged</th>
+        <th class="ev-num">Charging time</th><th class="ev-num">Energy</th><th>Mode</th>
+      </tr></thead>
+      <tbody>
+      {% for s in ev.home.rows %}
+      <tr>
+        <td style="white-space:nowrap;">{{ s.day }}</td>
+        <td>{{ s.start }}</td>
+        <td>{{ s.stop }}</td>
+        <td class="ev-num">{{ s.duration }}</td>
+        <td class="ev-num"><strong>{{ s.kwh }} kWh</strong></td>
+        <td>{{ s.mode }}{% if s.guest %} <span class="badge badge-pending">Guest</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <p class="ev-note">Energy is what the wallbox meter delivered, as recorded by Toyota.
+      {% if ev.home.empty %}Toyota also lists {{ ev.home.empty }} plug-in
+      event{{ '' if ev.home.empty == 1 else 's' }} with no energy recorded; those are left out,
+      so a charge Toyota failed to meter is missing here too.{% endif %}</p>
+  </div>
+  {% endif %}
+
+  {# ── Public charging ── #}
+  <div class="card">
+    <div class="card-title">Public charging · last 12 months</div>
+    {% if ev.public_error %}
+    <p style="font-size:13px;color:var(--muted);">Toyota did not return the public charging
+       history. Try again in a few minutes.</p>
+    {% elif ev.public.rows %}
+    <p style="font-size:13px;margin-bottom:1rem;">
+      <strong>{{ ev.public.total_kwh }} kWh</strong> in {{ ev.public.count }}
+      session{{ '' if ev.public.count == 1 else 's' }}{% if ev.public.total_cost %},
+      <strong>{{ ev.public.total_cost }}</strong>{% endif %}</p>
+    <div class="ev-scroll">
+    <table class="data-table">
+      <thead><tr>
+        <th>Date</th><th>Start</th><th>Where</th>
+        <th class="ev-num">Time</th><th class="ev-num">Energy</th><th class="ev-num">Cost</th>
+      </tr></thead>
+      <tbody>
+      {% for s in ev.public.rows %}
+      <tr>
+        <td style="white-space:nowrap;">{{ s.day }}</td>
+        <td>{{ s.start }}</td>
+        <td>{{ s.place }}{% if s.address %}<div style="font-size:11px;color:var(--muted);">{{ s.address }}</div>{% endif %}</td>
+        <td class="ev-num">{{ s.duration }}</td>
+        <td class="ev-num"><strong>{{ s.kwh }} kWh</strong></td>
+        <td class="ev-num">{{ s.cost }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% elif ev.public.contract == false %}
+    <p style="font-size:13px;color:var(--muted);">No public charging contract (Toyota Charging
+       Network) is active on this account, so Toyota has no public sessions to show. Charging
+       paid with another card or app never reaches Toyota.</p>
+    {% else %}
+    <p style="font-size:13px;color:var(--muted);">No public charging sessions through Toyota
+       in the last 12 months. Charging paid with another card or app never reaches Toyota.</p>
+    {% endif %}
+  </div>
+
+  <p style="font-size:12px;color:var(--muted);"><a href="/ev">↻ Reload</a></p>
+{% endif %}
+</div>
+"""
+
+
+def _ev_fmt_minutes(minutes):
+    if minutes is None:
+        return "—"
+    return f"{minutes // 60} h {minutes % 60:02d} min" if minutes >= 60 else f"{minutes} min"
+
+
+def _ev_view(data, tz_name):
+    """Turn ev_stats.load() output into display strings. No Toyota access here."""
+    import ev_stats
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        from datetime import timezone as _tzmod
+        tz, tz_name = _tzmod.utc, "UTC"
+
+    def day(dt):
+        return dt.astimezone(tz).strftime("%d %b %Y")
+
+    def clock(dt, ref=None):
+        if not dt:
+            return "—"
+        local = dt.astimezone(tz)
+        # Show the date as well when unplugging happened on a later day.
+        if ref and local.date() != ref.astimezone(tz).date():
+            return local.strftime("%d %b %H:%M")
+        return local.strftime("%H:%M")
+
+    view = {"tz": tz_name, "home_error": data["home_error"],
+            "public_error": data["public_error"], "home": None, "public": None}
+
+    if data["home"] is not None:
+        sessions = data["home"]["sessions"]
+        home = {"boxes": data["home"]["boxes"], "empty": data["home"]["empty"],
+                "sessions": bool(sessions)}
+        if sessions:
+            total = sum(s["kwh"] for s in sessions)
+            months = ev_stats.monthly(sessions, tz)
+            top = max(m["kwh"] for m in months) or 1
+            home.update({
+                "total_kwh": f"{total:.0f}", "count": len(sessions),
+                "avg_kwh": f"{total / len(sessions):.1f}",
+                "last_kwh": f"{sessions[0]['kwh']:.1f}", "last_day": day(sessions[0]["start"]),
+                "months": [{
+                    "label": datetime.strptime(m["month"], "%Y-%m").strftime("%b %Y"),
+                    "kwh": f"{m['kwh']:.1f}", "count": m["count"],
+                    "pct": round(100 * m["kwh"] / top, 1)} for m in months],
+                "rows": [{
+                    "day": day(s["start"]), "start": clock(s["start"]),
+                    "stop": clock(s["stop"], s["start"]),
+                    "duration": _ev_fmt_minutes(s["minutes"]),
+                    "kwh": f"{s['kwh']:.2f}",
+                    "mode": str(s["mode"]).replace("_", " ").capitalize()[:40],
+                    "guest": s["guest"]} for s in sessions],
+            })
+        view["home"] = home
+
+    if data["public"] is not None:
+        sessions = data["public"]["sessions"]
+        costs = {}
+        for s in sessions:
+            if s["cost"] is not None:
+                costs[s["currency"]] = costs.get(s["currency"], 0.0) + s["cost"]
+        view["public"] = {
+            "contract": data["public"]["contract"],
+            "count": len(sessions),
+            "total_kwh": f"{sum(s['kwh'] for s in sessions):.1f}",
+            "total_cost": " + ".join(f"{v:.2f} {c}".strip() for c, v in sorted(costs.items())),
+            "rows": [{
+                "day": day(s["start"]), "start": clock(s["start"]),
+                "place": s["place"] or "—", "address": s["address"],
+                "duration": _ev_fmt_minutes(s["minutes"]),
+                "kwh": f"{s['kwh']:.2f}",
+                "cost": (f"{s['cost']:.2f} {s['currency']}".strip()
+                         if s["cost"] is not None else "—")} for s in sessions],
+        }
+    return view
+
+
+@app.route("/ev", methods=["GET", "POST"])
+def ev_page():
+    username = USERNAME
+    password = PASSWORD
+    error    = None
+    ev       = None
+    tz_name  = "Europe/Brussels"
+
+    csrf_token = issue_csrf()
+
+    if request.method == "POST":
+        # Same reasoning as the tracker login: this forwards credentials to
+        # Toyota, so it must not be usable as a password-guessing proxy. Its own
+        # counter, so looking at charging history never eats tracker logins.
+        now = time.monotonic()
+        lkey = f"evlogin:{client_key()}"
+        with _rate_lock:
+            hits = _rate_hits[lkey]
+            while hits and hits[0] <= now - 300:
+                hits.popleft()
+            if len(hits) >= 10:
+                error = "Too many attempts. Please wait a few minutes and try again."
+            else:
+                hits.append(now)
+
+        if not error and not csrf_ok():
+            error = ("Your session expired or the request came from an untrusted page. "
+                     "Please reload and try again.")
+
+        if not error:
+            username = request.form.get("username", "")
+            password = request.form.get("password", "")
+
+    if not error and username and password:
+        try:
+            import ev_stats
+            tz_name = ev_stats.clean_timezone(
+                request.form.get("tz") or os.environ.get("TZ"), tz_name)
+            try:
+                ev = _ev_view(ev_stats.load(username, password, tz_name), tz_name)
+            except ev_stats.EvLoginError:
+                error = ("Toyota did not accept this email and password. Accounts with "
+                         "two-step verification cannot sign in here.")
+        except Exception as e:
+            # Type only: the message of a requests error can carry a URL, and no
+            # part of a user's charging data belongs in the log.
+            print(f"[ev] charging history failed: {type(e).__name__}", file=sys.stderr)
+            error = "Could not load your charging history from Toyota. Try again in a few minutes."
+            ev = None
+
+    resp = app.make_response(
+        render_template_string(EV_PAGE, ev=ev, error=error, username="",
+                               request=request, csrf_token=csrf_token,
+                               auto_submit=(request.method == "GET" and not error)))
+    resp.headers["Cache-Control"] = "no-store"
+    resp.set_cookie(CSRF_COOKIE, csrf_token, samesite="Lax",
+                    secure=(request.is_secure or
+                            request.headers.get("X-Forwarded-Proto") == "https"),
+                    max_age=60 * 60 * 12, path="/")
+    return resp
+
 
 @app.route("/api/vessel/<mmsi>")
 @rate_limited(max_hits=20, per_seconds=60)

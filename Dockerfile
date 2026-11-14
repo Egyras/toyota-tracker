@@ -65,6 +65,7 @@ RUN su -s /bin/sh pwuser -c 'ls /ms-playwright' >/dev/null
 
 # Copy app files
 COPY web.py /app/web.py
+COPY ev_stats.py /app/ev_stats.py
 COPY detect_vessel.js /app/detect_vessel.js
 
 EXPOSE 8080

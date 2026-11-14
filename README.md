@@ -101,6 +101,8 @@ Only anonymised statistics are saved per login:
 
 Verify this yourself in [`save_stats()`](web.py).
 
+The **Your EV stats** page stores nothing at all: charging history is fetched from Toyota, shown, and forgotten. It only reads (GET requests), so it cannot change anything on the car, the wallbox or the account, and it never wakes the car. See [`ev_stats.py`](ev_stats.py).
+
 ---
 
 ## Architecture
@@ -135,6 +137,7 @@ Git push → Jenkins (TrueNAS) → docker build + push → Docker Hub
 ```
 toyota-tracker/
 ├── web.py              # Flask app — tracker UI, stats, vessel API, DB logic
+├── ev_stats.py         # "Your EV stats" page — read-only charging history from Toyota
 ├── detect_vessel.js    # Playwright scraper — vessel detection + position
 ├── Dockerfile          # Python + Node + Playwright Chromium
 ├── Jenkinsfile         # CI/CD: build → push → deploy
@@ -192,6 +195,15 @@ Checkout → Build image → Push to Docker Hub → Deploy on TrueNAS
 | `weblos.toyota-europe.com/leads/ordered` | Order list + `createdOn` |
 | `cpb2cs.toyota-europe.com/api/orderTracker/user/{uuid}/orderStatus/{id}` | Order details, steps, delivery route |
 
+"Your EV stats" page (for delivered cars; same My Toyota login, MyToyota app API, GET only):
+
+| Endpoint | Purpose |
+|---|---|
+| `b2c-login.toyota-europe.com` | Sign-in, as the MyToyota app does |
+| `ctpa-oneapi…/v1/home-charging/charge-boxes` | Wallboxes on the account |
+| `ctpa-oneapi…/v1/home-charging/charge-boxes/{serial}/charging-sessions-history` | Home wallbox sessions (energy, times) |
+| `ctpa-oneapi…/v1/poi-service/public-charging/history` | Public charging sessions (Toyota Charging Network contract only) |
+
 Toyota does not expose step timestamps, vessel names, or real-time GPS via their API. All of those are derived by this tracker.
 
 ### Tracker (internal)
@@ -202,6 +214,7 @@ Toyota does not expose step timestamps, vessel names, or real-time GPS via their
 | `GET /api/vessel-detect/{hash}?depart_date=YYYY-MM-DD&leg=zeebrugge` | Manual date/leg override |
 | `GET /api/vessel/{mmsi}` | Live position for known MMSI |
 | `GET /stats/count` | Total tracked orders (nav badge) |
+| `GET, POST /ev` | Your EV stats page (charging history; nothing stored) |
 
 ---
 
