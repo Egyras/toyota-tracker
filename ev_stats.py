@@ -40,7 +40,10 @@ TOKEN_URL = LOGIN_BASE + "/oauth2/realms/root/realms/tme/access_token"
 
 # Public constants of the MyToyota app (the same ones the open-source pytoyoda
 # client uses). They identify the app, not a user.
-CLIENT_VERSION = "2.14.0"
+# Toyota's gateway refuses old app versions with 403 (2.14.0 stopped working on
+# 2026-12-16; 2.26.1 is the lowest accepted). If every data call starts failing
+# while the login still works, check this first.
+CLIENT_VERSION = "2.26.1"
 APP_API_KEY = "tTZipv6liF74PwMfk9Ed68AQ0bISswwf3iHQdqcF"
 APP_BASIC_AUTH = "basic b25lYXBwOm9uZWFwcA=="
 
