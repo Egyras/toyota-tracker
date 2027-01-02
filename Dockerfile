@@ -50,7 +50,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # Content-Security-Policy can forbid third-party script origins outright.
 # Served by the /vendor/leaflet route in web.py.
 RUN npm init -y \
-    && npm install --save-exact playwright@1.64.1 leaflet@1.9.4 \
+    && npm install --save-exact playwright@1.66.1 leaflet@1.9.4 \
     && npx playwright install chromium \
     && npx playwright install-deps chromium
 
