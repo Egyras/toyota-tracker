@@ -28,7 +28,10 @@ ARG OS_WEEK=none
 RUN echo "System packages for week ${OS_WEEK}" \
     && apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir requests==2.34.2 flask==3.1.3
+# The installers go afterwards: the app never uses them, and they only add findings
+# to the security scan.
+RUN pip install --no-cache-dir requests==2.34.2 flask==3.1.3 \
+    && pip uninstall -y setuptools wheel pip
 
 COPY --from=fetch /fetch/toyota/toyota.py /app/toyota.py
 COPY --from=fetch /fetch/node_modules/leaflet/dist /app/node_modules/leaflet/dist

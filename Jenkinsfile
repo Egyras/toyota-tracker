@@ -6,6 +6,12 @@ pipeline {
         TAG          = 'latest'
     }
 
+    options {
+        // One build at a time. While a build waits for a free Jenkins slot, polling
+        // would otherwise start another one for the same commit every minute.
+        disableConcurrentBuilds()
+    }
+
     triggers {
         pollSCM('* * * * *')
         // Monday morning: rebuild with the newest base image and system packages, even
