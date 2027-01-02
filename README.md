@@ -31,7 +31,7 @@ Once your car leaves the factory, the tracker automatically identifies which shi
 
 ### How it works
 
-The app keeps its own **ship log** (`ship_log.py`). About every half hour it asks [ShipInfo.net](https://shipinfo.net)'s free preview API where one of the 25 known Toyota carriers was last seen, and stores the answer in SQLite. Ships near Japan or Europe are asked about more often than ships at sea.
+The app keeps its own **ship log** (`ship_log.py`). About every half hour it asks [ShipInfo.net](https://shipinfo.net)'s free preview API where one of the 28 known Toyota carriers was last seen, and stores the answer in SQLite. Ships near Japan or Europe are asked about more often than ships at sea.
 
 ```
 leftTheFactory date recorded

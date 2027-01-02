@@ -29,32 +29,37 @@ KEEP_DAYS = 150
 LOG_START = "2027-01-02"    # nothing is known about sailings before this
 
 # MMSI -> (IMO, name). The only list of ships; web.py builds TOYOTA_CARRIERS from it.
+# Every number was checked against public ship registers on Jan 2, 2027, and _fetch
+# refuses an answer whose name differs. Likeliest ships first: they are asked first.
 CARRIERS = {
-    "431262000": ("9291347", "Hamburg Highway"),
-    "311995000": ("9388571", "Elbe Highway"),
-    "353100000": ("9291359", "Galveston Highway"),
-    "248910000": ("9138338", "Toreador"),
-    "432817000": ("9388545", "Altair Leader"),
-    "431816000": ("9342906", "Equuleus Leader"),
-    "432985000": ("9342894", "Garnet Leader"),
-    "431912000": ("9388533", "Sagittarius Leader"),
-    "354910000": ("9291361", "Adriatic Highway"),
-    "636022929": ("9388497", "Morning Claire"),
-    "477307600": ("9388501", "Morning Highway"),
-    "357795000": ("9388557", "Triton Leader"),
-    "636020245": ("9388521", "Spica Leader"),
-    "352006172": ("9388583", "Undine Highway"),
-    "372158000": ("9388509", "Marguerite Ace"),
-    "636022333": ("9580907", "Wild Rose Leader"),
-    "308688000": ("9388569", "Emerald Leader"),
-    "309905000": ("9604936", "Garnet Leader 2"),
     "432716000": ("9409340", "Bishu Highway"),
-    "431323000": ("9409352", "Cepheus Leader"),
-    "432988000": ("9342882", "Libra Leader"),
-    "431946000": ("9342918", "Leo Leader"),
-    "477816600": ("9388595", "Danube Highway"),
-    "308803000": ("9316309", "Danube Highway"),
     "636022937": ("9985411", "Orchid Leader"),
+    "431323000": ("9308883", "Cepheus Leader"),
+    "352006172": ("1024417", "Undine Highway"),
+    "431816000": ("9342906", "Equuleus Leader"),
+    "357795000": ("9553103", "Triton Leader"),
+    "636022333": ("9925370", "Wild Rose Leader"),
+    "431262000": ("9712644", "Hamburg Highway"),
+    "311995000": ("9316282", "Elbe Highway"),
+    "308803000": ("9316309", "Danube Highway"),
+    "308654000": ("9316311", "Seine Highway"),
+    "311996000": ("9316294", "Thames Highway"),
+    "311001734": ("1032919", "Hibiscus Leader"),
+    "432734000": ("9426374", "Pleiades Leader"),
+    "311001548": ("9982718", "Hera Highway"),
+    "308038000": ("9318486", "Coral Leader"),
+    "308688000": ("9361811", "Emerald Leader"),
+    "431912000": ("9283887", "Sagittarius Leader"),
+    "309905000": ("9357327", "Garnet Leader"),
+    "357682000": ("9181558", "Leo Leader"),
+    "636022754": ("9174490", "Libra Leader"),
+    "432817000": ("9539171", "Altair Leader"),
+    "432665000": ("9442885", "Adriatic Highway"),
+    "353100000": ("9675573", "Galveston Highway"),
+    "373398000": ("9620683", "Morning Claire"),
+    "372158000": ("9426386", "Marguerite Ace"),
+    "636020245": ("9536909", "Spica Leader"),
+    "248910000": ("9375288", "Toreador"),
 }
 
 # Boxes are (lat min, lat max, lon min, lon max).
@@ -113,9 +118,16 @@ def _fmt(dt):
 def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
+    # The first version asked with wrong IMO numbers, so some rows belong to other
+    # ships. Start that table afresh once; the poll count stays, for the daily limit.
+    cols = [r["name"] for r in db.execute("PRAGMA table_info(ship_positions)")]
+    if cols and "imo" not in cols:
+        db.execute("DROP TABLE ship_positions")
+        db.execute("UPDATE ship_polls SET mmsi='old'")
+        db.commit()
     db.executescript("""
         CREATE TABLE IF NOT EXISTS ship_positions (
-            mmsi TEXT NOT NULL, observed_at TEXT NOT NULL,
+            mmsi TEXT NOT NULL, imo TEXT, observed_at TEXT NOT NULL,
             lat REAL NOT NULL, lon REAL NOT NULL, speed REAL, course REAL,
             PRIMARY KEY (mmsi, observed_at));
         CREATE TABLE IF NOT EXISTS ship_polls (
@@ -142,12 +154,17 @@ def names(db):
     return out
 
 
+def _same_name(a, b):
+    """'Bishu-Highway' and 'BISHU HIGHWAY' are the same ship."""
+    return re.sub(r"[^a-z0-9]", "", str(a).lower()) == re.sub(r"[^a-z0-9]", "", str(b).lower())
+
+
 def _fetch(db, mmsi, kind, now):
     """Ask ShipInfo about one ship and store the answer. Returns its vessel record or None."""
     global _blocked_until
     if time.time() < _blocked_until:
         return None
-    imo = CARRIERS.get(mmsi, ("", ""))[0]
+    imo, name = CARRIERS.get(mmsi, ("", ""))
     vessel, wait = None, 0
     try:
         r = requests.get(API, params={"imo": imo} if imo else {"mmsi": mmsi},
@@ -162,12 +179,14 @@ def _fetch(db, mmsi, kind, now):
         v, p = data.get("vessel") or {}, data.get("latest_position") or {}
         if str(v.get("imo") if imo else v.get("mmsi")) != (imo or mmsi):
             raise ValueError("answer is about another ship")
+        if name and not _same_name(v.get("name"), name):
+            raise ValueError(f"IMO {imo} is not {name}, check CARRIERS")
         lat, lon, seen = float(p["lat"]), float(p["lng"]), _parse(p["updated"])
         if not (-90 <= lat <= 90 and -180 <= lon <= 180) or seen > now + timedelta(hours=1):
             raise ValueError("impossible position")
         num = lambda x: float(x) if isinstance(x, (int, float)) else None
-        db.execute("INSERT OR IGNORE INTO ship_positions VALUES (?,?,?,?,?,?)",
-                   (mmsi, _fmt(seen), lat, lon, num(p.get("speed_kn")), num(p.get("course_deg"))))
+        db.execute("INSERT OR IGNORE INTO ship_positions VALUES (?,?,?,?,?,?,?)",
+                   (mmsi, imo or None, _fmt(seen), lat, lon, num(p.get("speed_kn")), num(p.get("course_deg"))))
         vessel = v
     except Exception as e:
         # requests' messages can hold the whole URL; the type is enough for those

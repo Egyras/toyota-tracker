@@ -23,16 +23,16 @@ def fresh():
 def seed(path, mmsi, *rows):
     db = sl.connect(path)
     for when, (lat, lon), *speed in rows:
-        db.execute("INSERT INTO ship_positions VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO ship_positions VALUES (?,NULL,?,?,?,?,?)",
                    (mmsi, when + ":00", lat, lon, speed[0] if speed else 0, None))
     db.commit(); db.close()
 
 
 class Api:
     """Answers like the real service did on Jan 2, 2027."""
-    def __init__(self, pos=SEA, status=200, kind="Vehicles Carrier\n", age=15, headers=None, other=False):
+    def __init__(self, pos=SEA, status=200, kind="Vehicles Carrier\n", age=15, headers=None, other=False, name=None):
         self.calls, self.pos, self.status, self.kind, self.age = [], pos, status, kind, age
-        self.headers, self.other = headers or {}, other
+        self.headers, self.other, self.name = headers or {}, other, name
     def get(self, url, params, headers, **kw):
         assert headers["X-Agent-Name"] and headers["X-Agent-Vendor"]
         self.calls.append(params)
@@ -41,8 +41,9 @@ class Api:
             status_code, headers = api.status, api.headers
             def json(self):
                 imo = params.get("imo", "1234567")
+                name = api.name or next((n.replace(" ", "-") for i, n in sl.CARRIERS.values() if i == imo), "Tannhauser-X")
                 return {"status": "ok", "data": {
-                    "vessel": {"name": "Seine-Highway", "imo": 1 if api.other else int(imo),
+                    "vessel": {"name": name, "imo": 1 if api.other else int(imo),
                                "mmsi": int(params.get("mmsi", 1)), "type": api.kind},
                     "latest_position": {"lat": api.pos[0], "lng": api.pos[1], "speed_kn": 1.7, "course_deg": 306,
                                         "updated": sl._fmt(api.now - timedelta(hours=api.age))}}}
@@ -73,7 +74,7 @@ def test_schedule_stays_inside_the_limits():
         assert sum(t <= x < t + timedelta(days=1) for x in times) <= sl.SCHEDULED_PER_DAY
         assert sum(t <= x < t + timedelta(minutes=1) for x in times) <= 6
     assert len(times) > 3 * sl.SCHEDULED_PER_DAY
-    assert {c["imo"] for c in api.calls[:25]} == {i for i, _ in sl.CARRIERS.values()}, "every ship once first"
+    assert {c["imo"] for c in api.calls[:len(sl.CARRIERS)]} == {i for i, _ in sl.CARRIERS.values()}, "every ship once first"
 
 
 def test_restart_does_not_ask_again():
@@ -100,13 +101,40 @@ def test_ships_near_port_are_asked_more_often():
 
 
 def test_bad_answers_are_not_stored():
-    for api in (Api(status=500), Api(status=503), Api(pos=(999, 5)), Api(other=True), Api(age=-48)):
+    for api in (Api(status=500), Api(status=503), Api(pos=(999, 5)), Api(other=True), Api(name="Ever Given"), Api(age=-48)):
         path = fresh(); use(api)
         sl.poll_once(path, NOW)
         db = sl.connect(path)
         assert db.execute("SELECT COUNT(*) FROM ship_positions").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM ship_polls").fetchone()[0] == 1
         db.close()
+
+
+def test_ship_numbers_are_real():
+    for mmsi, (imo, name) in sl.CARRIERS.items():
+        assert len(mmsi) == 9 and sum(int(c) * (7 - k) for k, c in enumerate(imo[:6])) % 10 == int(imo[6]), name
+    assert len({i for i, _ in sl.CARRIERS.values()}) == len(sl.CARRIERS)
+
+
+def test_first_version_is_cleaned_up_once():
+    path = fresh()
+    db = sl.sqlite3.connect(path)
+    db.executescript("""CREATE TABLE ship_positions (mmsi TEXT, observed_at TEXT, lat REAL, lon REAL, speed REAL,
+                          course REAL, PRIMARY KEY (mmsi, observed_at));
+                        CREATE TABLE ship_polls (id INTEGER PRIMARY KEY, mmsi TEXT NOT NULL, polled_at TEXT NOT NULL,
+                          kind TEXT NOT NULL, ok INTEGER NOT NULL);""")
+    db.execute("INSERT INTO ship_positions VALUES (?,?,1,2,0,0)", (CEPHEUS, sl._fmt(NOW)))
+    for m in list(sl.CARRIERS)[:25]:
+        db.execute("INSERT INTO ship_polls (mmsi, polled_at, kind, ok) VALUES (?,?,'scheduled',1)", (m, sl._fmt(NOW)))
+    db.commit(); db.close()
+    api = use(Api())
+    run(path, api, 12)
+    assert len(api.calls) == sl.SCHEDULED_PER_DAY - 25, "today's earlier requests still count"
+    run(path, api, 48)
+    assert {c["imo"] for c in api.calls} == {i for i, _ in sl.CARRIERS.values()}
+    db = sl.connect(path)
+    assert db.execute("SELECT COUNT(DISTINCT mmsi) FROM ship_positions").fetchone()[0] == len(sl.CARRIERS)
+    db.close()
 
 
 def test_limit_reply_pauses_everything():
@@ -169,7 +197,7 @@ def test_feeder_leg():
 def test_lookup_is_capped():
     path, api = fresh(), use(Api())
     p = sl.position(path, "219000001", lookup=True, now=NOW)
-    assert p["name"] == "Seine Highway" and p["car_carrier"] and p["lat"] == SEA[0]
+    assert p["name"] == "Tannhauser X" and p["car_carrier"] and p["lat"] == SEA[0]
     for i in range(2, 30): sl.position(path, f"2190000{i:02d}", lookup=True, now=NOW)
     assert len(api.calls) == sl.LOOKUPS_PER_DAY
     assert sl.position(path, "219000088", now=NOW) is None and len(api.calls) == sl.LOOKUPS_PER_DAY
@@ -198,7 +226,7 @@ def test_web_page_flow():
     assert c.get("/api/vessel-detect/" + "c" * 16).status_code == 404
     assert c.get("/api/vessel/219000001").status_code == 404 and not api.calls, "open route must not use quota"
     r = c.post("/api/vessel-detect/" + "b" * 16, json={"mmsi": "219000001"}).get_json()
-    assert r["name"] == "Seine Highway" and r["verified"] is False, r
+    assert r["name"] == "Tannhauser X" and r["verified"] is False, r
     assert c.get("/api/vessel-detect/" + "b" * 16).get_json()["mmsi"] == "219000001", "a typed-in ship is kept"
     use(Api(kind="Tanker"), datetime.utcnow())
     assert c.post("/api/vessel-detect/" + "a" * 16, json={"mmsi": "219000002"}).status_code == 404
