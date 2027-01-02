@@ -4,13 +4,6 @@ pipeline {
     environment {
         IMAGE        = 'vaikis/toyota-tracker'
         TAG          = 'latest'
-        MST_EMAIL    = credentials('mst-email')
-        MST_PASSWORD = credentials('mst-password')
-        // Shared secret authenticating the web container to the scraper's
-        // internal API. Create this in Jenkins first:
-        //   Manage Jenkins > Credentials > add a "Secret text" with ID
-        //   'scraper-token', value: output of `openssl rand -hex 32`
-        SCRAPER_TOKEN = credentials('scraper-token')
     }
 
     triggers {
@@ -38,6 +31,16 @@ pipeline {
             }
         }
 
+        // Inside the built image: the Jenkins agent has no Python.
+        stage('Test') {
+            steps {
+                sh """
+                    docker run --rm ${IMAGE}:build-${env.BUILD_NUMBER} python /app/tests/test_ship_log.py
+                    docker run --rm ${IMAGE}:build-${env.BUILD_NUMBER} python /app/tests/test_ev.py
+                """
+            }
+        }
+
         stage('Push to Docker Hub') {
             steps {
                 withCredentials([usernamePassword(
@@ -55,22 +58,6 @@ pipeline {
             }
         }
 
-        // NOTE ON SECRETS: `-e MST_PASSWORD` is passed WITHOUT a value on purpose.
-        // Docker then copies it from Jenkins' own environment. Writing
-        // -e MST_PASSWORD="${MST_PASSWORD}" made Groovy interpolate the secret
-        // into the shell string, which put it in `docker run`'s argv — readable
-        // via `ps` by any user on the TrueNAS host. Jenkins also warns about
-        // Groovy-interpolated secrets in sh steps for the same reason.
-        //
-        // CHROMIUM_NO_SANDBOX=1 preserves today's behaviour. The image now runs
-        // the browser as the unprivileged `pwuser` rather than root, so a
-        // renderer exploit no longer lands as root — but Chromium's own sandbox
-        // still needs Docker's seccomp profile relaxed to create user
-        // namespaces. To finish the job:
-        //   1. ./install-seccomp-profile.sh          (once, on the host)
-        //   2. add --security-opt seccomp=/etc/docker/seccomp/playwright.json
-        //   3. delete the -e CHROMIUM_NO_SANDBOX=1 line
-        //   4. redeploy and confirm vessel detection still works
         stage('Deploy on TrueNAS') {
             steps {
                 withCredentials([usernamePassword(
@@ -92,75 +79,9 @@ pipeline {
                         docker rm   \$OLDPORT || true
                     fi
 
-                    # ── Networks ──────────────────────────────────────────────
-                    # toyota-internal is --internal: no gateway, so the scraper
-                    # cannot route anywhere except the web container. This is the
-                    # ONLY network the scraper shares with the web app.
-                    docker network inspect toyota-internal >/dev/null 2>&1 || \
-                        docker network create --internal toyota-internal
+                    # Left over from the browser scraper, which the ship log replaced.
+                    docker network rm toyota-internal toyota-egress 2>/dev/null || true
 
-                    # toyota-egress carries the scraper's outbound HTTPS to
-                    # myshiptracking.com. Fixed subnet so the host firewall rules
-                    # in install-lan-isolation.sh have a stable source range to
-                    # match on. Docker alone cannot say "internet yes, LAN no" —
-                    # that script is what actually blocks 192.168/10/172.16.
-                    docker network inspect toyota-egress >/dev/null 2>&1 || \
-                        docker network create --subnet 172.31.77.0/24 toyota-egress
-
-                    # ── Scraper ───────────────────────────────────────────────
-                    # Holds the MyShipTracking login and nothing else: no volume,
-                    # no DB_PATH, no published port, no Toyota credentials.
-                    #
-                    # --user pwuser: the container is unprivileged from PID 1, so
-                    # Chromium can sandbox and nothing needs to setuid. An earlier
-                    # version ran as root and had web.py drop privileges per
-                    # subprocess — which fails with EPERM under --cap-drop=ALL,
-                    # because dropping to another user needs CAP_SETUID/SETGID.
-                    # Starting unprivileged avoids needing the capability at all.
-                    #
-                    # tmpfs needs mode=1777: Docker's default is root-owned, and
-                    # pwuser must be able to write both /tmp and its HOME or
-                    # Chromium will not start.
-                    #
-                    # No --ipc=host: it shared the HOST's IPC namespace (SysV
-                    # shm, semaphores, message queues) with the one container
-                    # built to be the least trusted. Chromium does not need it —
-                    # --disable-dev-shm-usage already keeps shared memory in /tmp.
-                    #
-                    # /tmp is deliberately NOT noexec —
-                    # with --disable-dev-shm-usage Chromium maps shared memory
-                    # there, and noexec breaks it in ways that are hard to read
-                    # from the logs.
-                    docker run -d \
-                        --name    toyota-scraper \
-                        --restart unless-stopped \
-                        --init \
-                        --network toyota-egress \
-                        --user    pwuser \
-                        --cap-drop=ALL \
-                        --security-opt no-new-privileges \
-                        --pids-limit 512 \
-                        --memory 2g \
-                        --read-only \
-                        --tmpfs /tmp:rw,nosuid,size=512m,mode=1777 \
-                        --tmpfs /home/pwuser:rw,nosuid,size=256m,mode=1777 \
-                        -e        ROLE=scraper \
-                        -e        MST_EMAIL \
-                        -e        MST_PASSWORD \
-                        -e        SCRAPER_TOKEN \
-                        -e        CHROMIUM_NO_SANDBOX=1 \
-                        ${IMAGE}:${TAG}
-
-                    docker network connect toyota-internal toyota-scraper
-
-                    # ── Web ───────────────────────────────────────────────────
-                    # Keeps the database and users' Toyota credentials. Note the
-                    # absence of MST_EMAIL/MST_PASSWORD: it no longer runs a
-                    # browser, so it has no use for them.
-                    # Stays on the DEFAULT bridge with -p exactly as before:
-                    # published ports do not work on an --internal network, and
-                    # the Cloudflare tunnel has to be able to reach this.
-                    # toyota-internal is then attached as a second interface.
                     docker run -d \
                         --name    toyota-tracker \
                         --restart unless-stopped \
@@ -171,25 +92,11 @@ pipeline {
                         --memory 1g \
                         -p        8889:8080 \
                         -e        DB_PATH=/data/stats.db \
-                        -e        ROLE=web \
-                        -e        SCRAPER_URL=http://toyota-scraper:8080 \
-                        -e        SCRAPER_TOKEN \
                         -v        toyota-tracker-data:/data \
                         ${IMAGE}:${TAG}
 
-                    docker network connect toyota-internal toyota-tracker
-
-                    # Fail the build if the two cannot talk — otherwise vessel
-                    # detection silently returns nothing and looks like a data bug.
                     sleep 5
-                    docker exec toyota-tracker python -c "
-import os,sys,urllib.request
-try:
-    r=urllib.request.urlopen(os.environ['SCRAPER_URL']+'/healthz',timeout=10)
-    print('scraper healthz:', r.read().decode())
-except Exception as e:
-    sys.exit('FATAL: web container cannot reach scraper: %s' % e)
-"
+                    docker exec toyota-tracker python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=10).read().decode())"
 
                     echo "Deployed ${IMAGE}:${TAG} as build #${env.BUILD_NUMBER}"
                 """

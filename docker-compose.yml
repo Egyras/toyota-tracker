@@ -11,6 +11,7 @@ services:
       - "8889:8080"
     environment:
       - DB_PATH=/data/stats.db
+      - SHIP_LOG=0        # don't use up the ShipInfo quota from a dev machine
       - TOYOTA_USERNAME=
       - TOYOTA_PASSWORD=
     volumes:

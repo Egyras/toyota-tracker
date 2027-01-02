@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Toyota Order Tracker — Flask web wrapper with anonymized stats collection."""
 import os, sys, json, sqlite3, subprocess, threading, time, hmac, secrets, logging
+
+import ship_log
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from flask import Flask, render_template_string, request, g, jsonify, send_from_directory
@@ -61,8 +63,6 @@ def _log_access(response):
 USERNAME     = os.environ.get("TOYOTA_USERNAME", "")
 PASSWORD     = os.environ.get("TOYOTA_PASSWORD", "")
 DB_PATH      = os.environ.get("DB_PATH", "/data/stats.db")
-MST_EMAIL    = os.environ.get("MST_EMAIL", "")
-MST_PASSWORD = os.environ.get("MST_PASSWORD", "")
 
 # Set BEHIND_TRUSTED_PROXY=0 if the app is ever exposed directly instead of via
 # the Cloudflare tunnel — see client_key() for why this matters.
@@ -71,65 +71,8 @@ BEHIND_TRUSTED_PROXY = os.environ.get("BEHIND_TRUSTED_PROXY", "1") == "1"
 # script-src free of third-party origins.
 VENDOR_DIR = os.environ.get("VENDOR_DIR", "/app/node_modules")
 
-# ── Roles ─────────────────────────────────────────────────────────────────────
-# One image, two jobs, chosen at runtime:
-#
-#   ROLE=web      the Flask site. Holds the database and receives users' Toyota
-#                 credentials. Owns NO MyShipTracking login and never launches a
-#                 browser — it asks the scraper over the internal network.
-#   ROLE=scraper  runs Chromium against myshiptracking.com. Holds ONLY the MST
-#                 login: no database, no Toyota credentials, no published port,
-#                 no route off the internal network except outbound HTTPS.
-#
-# The point of the split is blast radius. Chromium visiting a third party we do
-# not control is the most likely place to get code execution; putting it in a
-# container that holds nothing and can reach nothing means an exploit there wins
-# a MyShipTracking account, not the database and not a foothold on the LAN.
-ROLE = os.environ.get("ROLE", "web").strip().lower()
-if ROLE not in ("web", "scraper"):
-    print(f"[config] unknown ROLE={ROLE!r}, defaulting to 'web'", file=sys.stderr)
-    ROLE = "web"
-
-# Base URL of the scraper service, e.g. http://toyota-scraper:8080. Empty means
-# single-container mode: the web role runs the browser itself, exactly as before.
-SCRAPER_URL   = os.environ.get("SCRAPER_URL", "").strip()
-# Shared secret for the internal endpoint. Defence in depth — the scraper is not
-# published and sits on an internal Docker network, but nothing about that should
-# be load-bearing on its own.
-SCRAPER_TOKEN = os.environ.get("SCRAPER_TOKEN", "").strip()
-
-# Unprivileged account the browser scraper runs as. Chromium will not enable its
-# sandbox while running as root, which is the only reason detect_vessel.js used
-# to pass --no-sandbox. Created in the Dockerfile. Set SCRAPER_USER="" to run the
-# scraper as the current user (i.e. root) if the account is missing.
-SCRAPER_USER = os.environ.get("SCRAPER_USER", "pwuser")
-SCRAPER_HOME = os.environ.get("SCRAPER_HOME", "/home/pwuser")
-
-
-def _drop_priv_kwargs():
-    """subprocess kwargs that run the browser as SCRAPER_USER instead of root.
-
-    Returns {} when we are already unprivileged, when no such account exists, or
-    on any platform without POSIX users — in every one of those cases the caller
-    behaves exactly as before, so a misconfigured image degrades to the old
-    behaviour rather than failing to scrape at all.
-    """
-    if not SCRAPER_USER:
-        return {}
-    try:
-        if os.geteuid() != 0:      # already unprivileged, nothing to drop
-            return {}
-        import pwd
-        entry = pwd.getpwnam(SCRAPER_USER)
-    except (AttributeError, ImportError, KeyError):
-        print(f"[scraper] user {SCRAPER_USER!r} unavailable — running browser as current user",
-              file=sys.stderr)
-        return {}
-    return {"user": entry.pw_uid, "group": entry.pw_gid}
-
-
-# Legs the detector knows about — mirrors PORT_IDS in detect_vessel.js. Used to
-# reject arbitrary ?leg= values before they reach the scraper or the database.
+# Legs a car can travel on. Used to reject arbitrary ?leg= values before they
+# reach the ship log or the database.
 VALID_LEGS = {
     "nagoya", "yokkaichi", "hiroshima",
     "zeebrugge", "bremerhaven", "antwerp", "southampton", "portbury",
@@ -139,16 +82,6 @@ VALID_LEGS = {
 
 
 # ── Abuse controls ────────────────────────────────────────────────────────────
-# /api/vessel-detect spawns a headless Chromium via detect_vessel.js with a
-# 120 s timeout. Unauthenticated and unthrottled, a handful of concurrent
-# requests is enough to exhaust the box, so it needs both a per-client limit
-# and a hard ceiling on how many scrapers can ever run at once.
-
-# Only ever this many scraper subprocesses concurrently, process-wide. This is
-# the backstop that cannot be evaded by forging client identity.
-SCRAPER_SLOTS = int(os.environ.get("SCRAPER_SLOTS", "2"))
-_scraper_sem  = threading.BoundedSemaphore(SCRAPER_SLOTS)
-
 _rate_lock    = threading.Lock()
 _rate_hits    = defaultdict(deque)   # client key -> deque of request timestamps
 
@@ -252,35 +185,9 @@ def rate_limited(max_hits, per_seconds):
 
 # Known Toyota Europe-route car carriers (K-Line HIGHWAY + NYK LEADER)
 # These regularly serve Nagoya/Yokkaichi → Singapore → Suez → Zeebrugge → Nordic
-TOYOTA_CARRIERS = {
-    "431262000": "Hamburg Highway",
-    "311995000": "Elbe Highway",
-    "353100000": "Galveston Highway",
-    "248910000": "Toreador",
-    "432817000": "Altair Leader",
-    "431816000": "Equuleus Leader",
-    "432985000": "Garnet Leader",
-    "431912000": "Sagittarius Leader",
-    "354910000": "Adriatic Highway",
-    "636022929": "Morning Claire",
-    "477307600": "Morning Highway",
-    "357795000": "Triton Leader",
-    "636020245": "Spica Leader",
-    "352006172": "Undine Highway",
-    "372158000": "Marguerite Ace",
-    "636022333": "Wild Rose Leader",
-    "308688000": "Emerald Leader",
-    "309905000": "Garnet Leader 2",
-    "432716000": "Bishu Highway",
-    "431323000": "Cepheus Leader",
-    "432988000": "Libra Leader",
-    "431946000": "Leo Leader",
-    "477816600": "Danube Highway",
-    "308803000": "Danube Highway",   # K-Line EUR feeder, IMO 9316309
-    # Note: Vela Leader (MMSI 636024024) is a real NYK PCC but serves Asia/Americas/Europe
-    # routes. We deliberately keep her unverified so the destination filter is the gate —
-    # she's only "correct" for European orders when AIS dest indicates a European port.
-}
+# MMSI -> name. Vela Leader (636024024) is left out on purpose: she also serves
+# Asia and the Americas.
+TOYOTA_CARRIERS = {mmsi: name for mmsi, (_, name) in ship_log.CARRIERS.items()}
 
 def is_wrong_continent_for_order(vessel_dest: str, order_dest_country: str) -> bool:
     """Return True if vessel's AIS destination is on a completely different
@@ -321,172 +228,16 @@ def is_wrong_continent_for_order(vessel_dest: str, order_dest_country: str) -> b
     return False
 
 
-def _detect_local(argv, timeout):
-    """Run detect_vessel.js in this container and return its parsed JSON, or None.
-
-    This is where the browser actually launches, so the concurrency ceiling and
-    the privilege drop both live here — which means they apply automatically
-    whichever container ends up doing the work.
-    """
-    env = os.environ.copy()
-    env['MST_EMAIL']    = MST_EMAIL
-    env['MST_PASSWORD'] = MST_PASSWORD
-    env['HOME']         = SCRAPER_HOME   # Chromium needs a writable HOME
-    # Hard ceiling on concurrent Chromium instances. Waiting rather than failing
-    # keeps normal single-user page loads working unchanged; the short timeout
-    # means a saturated queue degrades to "not detected" instead of piling up
-    # processes.
-    if not _scraper_sem.acquire(timeout=20):
-        print("[vessel scraper] all scraper slots busy, skipping", file=sys.stderr)
-        return None
-    drop = _drop_priv_kwargs()
-    try:
-        try:
-            result = subprocess.run(
-                ['node', '/app/detect_vessel.js', *argv],
-                capture_output=True, text=True, timeout=timeout, env=env, **drop
-            )
-        except PermissionError:
-            # Dropping to another user needs CAP_SETUID/CAP_SETGID. Under
-            # --cap-drop=ALL those are gone, so the setuid in the child fails with
-            # EPERM and nothing runs at all — the hardening defeats itself.
-            #
-            # The proper fix is to start the container as an unprivileged user
-            # (--user pwuser), which makes this drop unnecessary; see the scraper
-            # stage in the Jenkinsfile. This retry is the safety net for any
-            # deployment still combining root + --cap-drop=ALL: run the detector
-            # without dropping rather than failing outright, and say so.
-            if not drop:
-                raise
-            print("[vessel scraper] cannot drop to unprivileged user "
-                  "(CAP_SETUID/CAP_SETGID unavailable, likely --cap-drop=ALL). "
-                  "Running the browser as the current user instead — prefer "
-                  "starting the container with --user.", file=sys.stderr)
-            drop = {}
-            result = subprocess.run(
-                ['node', '/app/detect_vessel.js', *argv],
-                capture_output=True, text=True, timeout=timeout, env=env
-            )
-    except subprocess.TimeoutExpired as te:
-        print(f"[vessel scraper] timed out after {timeout}s", file=sys.stderr)
-        if te.stderr:
-            partial = te.stderr if isinstance(te.stderr, str) else te.stderr.decode(errors="replace")
-            print(f"[detector partial stderr]\n{partial[-4000:]}", file=sys.stderr)
-        if te.stdout:
-            partial_out = te.stdout if isinstance(te.stdout, str) else te.stdout.decode(errors="replace")
-            print(f"[detector partial stdout]\n{partial_out[-2000:]}", file=sys.stderr)
-        return None
-    except Exception as e:
-        # Catch-all on purpose. subprocess.run raises for a whole family of
-        # environment problems that have nothing to do with detection —
-        # FileNotFoundError if `node` is missing, PermissionError if the
-        # unprivileged user cannot exec it, KeyError from the user= drop, OSError
-        # on a read-only path. Letting those escape turned into a bare HTTP 500
-        # with an HTML body, which told the caller nothing and hid the real
-        # cause. Log it loudly, return None, let the caller degrade normally.
-        import traceback
-        print(f"[vessel scraper] FAILED to launch detector: {type(e).__name__}: {e}",
-              file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        return None
-    finally:
-        _scraper_sem.release()
-    # detect_vessel.js narrates everything it does on stderr: the port page it
-    # requested, which vessels it saw, how each candidate scored, why any were
-    # rejected. Previously that was only printed when the process EXITED
-    # non-zero — but the interesting failure is "ran fine, found nothing", which
-    # exits 0. That made an empty result indistinguishable from a login failure,
-    # an empty port listing, or every candidate being filtered out.
-    if result.stderr and result.stderr.strip():
-        print(f"[detector stderr]\n{result.stderr[-4000:]}", file=sys.stderr)
-
-    if result.returncode != 0:
-        print(f"[vessel scraper] detector exited {result.returncode}", file=sys.stderr)
-        return None
-    if not result.stdout.strip():
-        print("[vessel scraper] detector produced no output", file=sys.stderr)
-        return None
-    try:
-        data = json.loads(result.stdout)
-    except ValueError as e:
-        print(f"[vessel scraper] bad JSON: {e} — first 300 chars: "
-              f"{result.stdout[:300]!r}", file=sys.stderr)
-        return None
-    n = len(data.get('matches') or []) if isinstance(data, dict) else 0
-    print(f"[vessel scraper] detector ok: {n} match(es), "
-          f"position={'yes' if (isinstance(data, dict) and data.get('position')) else 'no'}",
-          file=sys.stderr)
-    return data
-
-
-def _detect_remote(argv, timeout):
-    """Ask the isolated scraper container to do it, over the internal network.
-
-    The scraper holds only the MyShipTracking login — no database, no Toyota
-    credentials, no route to the LAN — so a Chromium compromise there yields
-    nothing but that one account. See run_detector() for why this indirection
-    exists at all.
-    """
-    import requests
-    try:
-        r = requests.post(
-            SCRAPER_URL.rstrip('/') + '/internal/detect',
-            json={"argv": list(argv)},
-            headers={"X-Scraper-Token": SCRAPER_TOKEN},
-            timeout=timeout + 15,   # allow for queueing on the scraper side
-        )
-    except Exception as e:
-        print(f"[vessel scraper] scraper service unreachable: {e}", file=sys.stderr)
-        return None
-    if r.status_code != 200:
-        # Surface the scraper's own diagnosis when it sends one. Truncating to
-        # 200 chars previously clipped a Flask HTML error page down to its
-        # doctype, which is why this looked like a mystery rather than a bug.
-        detail = r.text
-        try:
-            j = r.json()
-            detail = j.get("detail") or j.get("error") or r.text
-        except ValueError:
-            detail = "(non-JSON body — check `docker logs toyota-scraper`) " + r.text[:200]
-        print(f"[vessel scraper] scraper service returned {r.status_code}: {detail}",
-              file=sys.stderr)
-        return None
-    try:
-        body = r.json()
-    except ValueError:
-        return None
-    return body.get("result")
-
-
-def run_detector(argv, timeout):
-    """Single entry point for 'run the browser scraper and give me its JSON'.
-
-    Both call sites below used to shell out directly. Routing them through here
-    means the web container can hand the work to a separate, network-isolated
-    container without either call site knowing. If SCRAPER_URL is unset the
-    behaviour is byte-for-byte what it was before, so a single-container deploy
-    keeps working unchanged.
-    """
-    if SCRAPER_URL and ROLE == "web":
-        return _detect_remote(argv, timeout)
-    return _detect_local(argv, timeout)
-
-
 def get_vessel_position(mmsi: str, order_dest_country: str = None,
-                        known_name: str = "") -> dict | None:
-    """known_name: vessel name the CALLER already established, e.g. from the port
-    departure listing during detection. The position lookup re-derives the name
-    from a different endpoint, and when that endpoint returns no name the vessel
-    was rejected outright as "not a known carrier" — discarding a name we had
-    already read a moment earlier off the page that matched the carrier filter in
-    the first place. Passing it in keeps that knowledge instead of throwing it
-    away and failing the validation on it."""
-    """Get vessel position — scrape MyShipTracking first (free), fallback to aisstream/DataDocked."""
-    # Try MST scraper (free, same login we use for detection).
-    # See detect_vessel_scraper() on why SCRAPER_URL bypasses the credential check.
-    if SCRAPER_URL or (MST_EMAIL and MST_PASSWORD):
+                        known_name: str = "", lookup: bool = False) -> dict | None:
+    """Newest position from the ship log (see ship_log.py).
+
+    lookup: may ask ShipInfo once about a ship that isn't in the log yet. Only set
+    for visitors with a known order, never on the open /api/vessel route.
+    known_name: name the caller already has, used if the log has none."""
+    if mmsi:
         try:
-            data = run_detector(['dummy', mmsi], 60)
+            data = {'position': ship_log.position(DB_PATH, str(mmsi), lookup=lookup) or {}}
             if data:
                 pos  = data.get('position', {})
                 if pos.get('lat'):
@@ -506,13 +257,13 @@ def get_vessel_position(mmsi: str, order_dest_country: str = None,
                     is_known = bool(TOYOTA_CARRIERS.get(mmsi))
                     # 1. Hard reject: heading TO Japan (inbound)
                     if vdest.startswith('JP ') or vdest.startswith('JP-'):
-                        print(f"[vessel pos scraper] Rejected MMSI {mmsi}: AIS dest='{vdest}' "
+                        print(f"[vessel position] Rejected MMSI {mmsi}: AIS dest='{vdest}' "
                               f"indicates INBOUND to Japan (Toyota cargo is OUTbound)",
                               file=sys.stderr)
                         return None
                     # 2. Hard reject: destination on different continent
                     if is_wrong_continent_for_order(vdest, order_dest_country):
-                        print(f"[vessel pos scraper] Rejected MMSI {mmsi} name='{vname}': "
+                        print(f"[vessel position] Rejected MMSI {mmsi} name='{vname}': "
                               f"order is to {order_dest_country} but AIS dest='{vdest}' "
                               f"(wrong continent)", file=sys.stderr)
                         return None
@@ -527,17 +278,18 @@ def get_vessel_position(mmsi: str, order_dest_country: str = None,
                             re.IGNORECASE
                         )
                         glovis_pattern = re.compile(r'^glovis\b', re.IGNORECASE)
-                        if vname and (pcc_pattern.search(vname) or glovis_pattern.search(vname)):
+                        if vname and (pos.get('car_carrier') or pcc_pattern.search(vname)
+                                      or glovis_pattern.search(vname)):
                             verified = False  # plausibly a PCC, show with warning
-                            print(f"[vessel pos scraper] UNVERIFIED carrier: MMSI {mmsi} "
+                            print(f"[vessel position] UNVERIFIED carrier: MMSI {mmsi} "
                                   f"name='{vname}' — name fits PCC pattern, not in our database",
                                   file=sys.stderr)
                         elif not vname:
-                            print(f"[vessel pos scraper] Rejected MMSI {mmsi}: no vessel name "
+                            print(f"[vessel position] Rejected MMSI {mmsi}: no vessel name "
                                   f"resolved, not a known carrier", file=sys.stderr)
                             return None
                         else:
-                            print(f"[vessel pos scraper] Rejected MMSI {mmsi} name='{vname}': "
+                            print(f"[vessel position] Rejected MMSI {mmsi} name='{vname}': "
                                   f"doesn't match any PCC naming pattern", file=sys.stderr)
                             return None
                     return {
@@ -550,22 +302,12 @@ def get_vessel_position(mmsi: str, order_dest_country: str = None,
                         'destination': pos.get('dest', ''),
                         'eta':         pos.get('eta', ''),
                         'updated':     pos.get('updated', ''),
-                        'source':      pos.get('source', 'myshiptracking'),
+                        'source':      pos.get('source', 'shipinfo'),
                         'verified':    verified,
                     }
         except Exception as e:
-            print(f"[vessel pos scraper] {e}", file=sys.stderr)
+            print(f"[vessel position] {e}", file=sys.stderr)
 
-    # (An aisstream.io fallback used to be called here, but neither asyncio nor
-    # _fetch_vessel_position existed, so it always raised and was swallowed.
-    # Removed rather than left looking like a working code path.)
-
-    # Last resort: DataDocked (satellite, uses credits) — never implemented.
-    # This used to `return _fetch_datadocked(mmsi)`, a function that does not
-    # exist anywhere in the file, so whenever the scraper and aisstream both came
-    # up empty the endpoint raised NameError and returned 500 instead of the
-    # intended "no position data" 404. Returning None restores that contract;
-    # wire in a real satellite lookup here if it is ever added.
     return None
 
 
@@ -604,62 +346,24 @@ def _cache_vessel(db, order_hash: str, vessel: dict, leg: str = "nagoya"):
         print(f"[vessel cache] {e}", file=sys.stderr)
 
 
-def detect_vessel_scraper(left_factory_date: str, leg: str = "nagoya",
-                          dest_country: str = "", hub_port: str = "",
-                          window_end: str = "", next_hub: str = "") -> dict | None:
-    """
-    Detect vessel by scraping MyShipTracking port departures.
-    leg: nagoya (default), zeebrugge, malmo, bremerhaven etc.
-    dest_country: order destination country, used for route region matching.
-    hub_port: intermediate hub (e.g. SAGUNTO, ZEEBRUGGE) to override region inference.
-    window_end: date the car was first seen at the NEXT hub. On a feeder leg the
-        sailing is bracketed — it cannot have left before the car reached this
-        hub, and cannot have arrived after the car showed up at the next one —
-        so this turns a guessed +/-N day span into an interval derived from two
-        real observations.
-    """
-    # MST credentials live on whichever container actually runs the browser. In
-    # the split deployment that is the scraper, and the web container has none —
-    # so only gate on them when we are the one doing the work.
-    if not SCRAPER_URL and (not MST_EMAIL or not MST_PASSWORD):
-        return None
-    try:
-        data = run_detector(
-            [left_factory_date, '', leg, dest_country or '', hub_port or '',
-             window_end or '', next_hub or ''], 120)
-        if not data:
-            return None
-        matches = data.get('matches', [])
-        if not matches:
-            return None
-        for m in matches:
-            if m.get('mmsi'):
-                return {
-                    'mmsi':          m['mmsi'],
-                    'name':          m.get('vessel', ''),
-                    'source':        'scraper',
-                    'time':          m.get('time', ''),
-                    'leg':           leg,
-                    'berth_verified': data.get('berth_verified', False),
-                    # Close runners-up from the detector — surfaced to the UI so
-                    # the user sees "or Seine Highway" instead of a false-certain
-                    # single vessel when two plausible candidates tied.
-                    'alternates':    data.get('alternates') or [],
-                }
-        return None
-    except Exception as e:
-        print(f"[vessel scraper] {e}", file=sys.stderr)
-        return None
-
-
 def detect_vessel(left_factory_date: str, leg: str = "nagoya",
                   dest_country: str = "", hub_port: str = "",
                   window_end: str = "", next_hub: str = "") -> dict | None:
-    """Auto-detect vessel via MyShipTracking port departure scraper."""
+    """Find the ship in the ship log.
+
+    hub_port: intermediate hub, used to tell northern from Mediterranean routes.
+    window_end: date the car was first seen at the NEXT hub. On a feeder leg the
+        sailing is bracketed by two real observations instead of a guessed span.
+    """
     if not left_factory_date:
         return None
-    vessel = detect_vessel_scraper(left_factory_date, leg=leg, dest_country=dest_country,
-                                   hub_port=hub_port, window_end=window_end, next_hub=next_hub)
+    try:
+        hit = ship_log.detect(DB_PATH, left_factory_date, leg=leg, dest_country=dest_country,
+                              hub_port=hub_port, window_end=window_end, next_hub=next_hub)
+    except Exception as e:
+        print(f"[detect_vessel] {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+    vessel = {**hit, 'source': 'ship log', 'leg': leg} if hit else None
     if vessel:
         # Hand over the name detection already resolved, so the position lookup
         # does not reject the vessel for lacking one.
@@ -757,7 +461,7 @@ def get_db():
         if 'berth_verified' not in vo_cols:
             db.execute("ALTER TABLE vessel_overrides ADD COLUMN berth_verified INTEGER DEFAULT 0")
         # Persist runners-up so the cached path can replay "Elbe Highway or Seine
-        # Highway" — without this the JSON list computed by the scraper is
+        # Highway" — without this the JSON list found by detection is
         # thrown away and only ever seen on the very first detection.
         if 'alternates_json' not in vo_cols:
             db.execute("ALTER TABLE vessel_overrides ADD COLUMN alternates_json TEXT")
@@ -2575,7 +2279,7 @@ TRACKER_PAGE = BASE + """
       <div class="vessel-card-header">
         <div class="vessel-card-main">
           <div class="vessel-card-label">
-            <span class="vessel-pulse"></span>Vessel detected · Live
+            <span class="vessel-pulse"></span>Vessel detected
             <span class="vessel-stale" id="vessel-stale" style="display:none;">Updated ?h ago</span>
             <span id="vessel-unverified" style="display:none;margin-left:8px;
                   background:rgba(227,179,65,0.15);border:1px solid rgba(227,179,65,0.4);
@@ -2631,6 +2335,10 @@ TRACKER_PAGE = BASE + """
         </div>
       </div>
       <div class="vessel-card-links" id="vessel-links"></div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;">
+        Position is at least 14 hours old. Data by
+        <a href="https://shipinfo.net" target="_blank" rel="noopener" style="color:inherit;">ShipInfo.net</a>
+      </div>
     </div>
 
     <!-- Vessel auto-detection runs automatically, inline controls below for manual override -->
@@ -2657,9 +2365,9 @@ TRACKER_PAGE = BASE + """
         and click <strong style="color:var(--red);">🔍 Detect</strong>.
         <br><br>
         <span style="font-size:11px;opacity:0.85;">
-          📅 <strong>Note:</strong> Port departure data is only available for the last ~20 days.
-          If your car left the factory more than three weeks ago — or if you already entered
-          the date and detection still failed — find your ship at
+          📅 <strong>Note:</strong> Our ship log only started on 2 January 2027.
+          If your ship sailed before that, or if you already entered the date and
+          detection still failed, find your ship at
           <a href="https://www.myshiptracking.com" target="_blank"
              style="color:#e3b341;">MyShipTracking</a> and paste the MMSI directly into the
           <strong>MMSI</strong> field below.
@@ -2667,14 +2375,14 @@ TRACKER_PAGE = BASE + """
       </div>
     </div>
 
-    <!-- MST history limit warning — only shown from the detection-FAILURE
+    <!-- Ship log start warning — only shown from the detection-FAILURE
          branch below (see fetch('/api/vessel-detect...').then(...) else-if),
          never eagerly on page load. Previously this script unconditionally
          set display:block based purely on days-since-factory > 20, with no
          check for whether detection actually succeeded — so a confirmed,
          live, berth-verified vessel would still show "detection may not
          work" right next to it, which is contradictory and confusing. Now
-         we only compute/stash the day count here; actual visibility is
+         we only work out whether the date is too early here; actual visibility is
          decided where we know the real outcome. -->
     {% set lf_date = order._step_dates.leftTheFactory.current if order._step_dates and order._step_dates.leftTheFactory else '' %}
     {% if lf_date %}
@@ -2683,12 +2391,10 @@ TRACKER_PAGE = BASE + """
          border-radius:8px;font-size:12px;color:#e3b341;line-height:1.6;">
       <strong>⚠️ Vessel detection may not work</strong><br>
       <span style="color:var(--muted);">
-        Port departure records are only available for the last ~20 days.
-        Your car left the factory <span id="days-since-factory"></span> days ago —
-        the Nagoya departure data may no longer be accessible.<br>
+        Our ship log only started on 2 January 2027, and your car left the
+        factory before or around that day.<br>
         <strong style="color:var(--text);">To track your vessel:</strong>
-        enter the departure date from your Toyota email below and click 🔍 Detect,
-        or enter the MMSI directly if you already found the ship on
+        enter its MMSI below and click 🔍 Detect. You can look the ship up on
         <a href="https://www.myshiptracking.com" target="_blank" style="color:#e3b341;">MyShipTracking</a>.
       </span>
     </div>
@@ -2696,12 +2402,10 @@ TRACKER_PAGE = BASE + """
     (function(){
       var lf = '{{ lf_date }}';
       if(!lf) return;
-      var days = Math.floor((Date.now() - new Date(lf).getTime()) / 86400000);
-      document.getElementById('days-since-factory').textContent = days;
       // Stash for the detection-failure branch to consult — it decides
       // whether to actually show this warning, only once we know
       // detection genuinely failed (not just based on day count alone).
-      window.daysSinceFactoryDeparture = days;
+      window.sailedBeforeShipLog = lf < '2027-01-09';   // the email comes up to 6 days after sailing
     })();
     </script>
     {% endif %}
@@ -2940,11 +2644,14 @@ TRACKER_PAGE = BASE + """
     if(mmsi) localStorage.setItem('vessel_mmsi_'+orderId+'_'+leg, mmsi);
     // If MMSI provided directly, use vessel API
     if(mmsi) {
-      localStorage.setItem('vessel_mmsi_'+orderId, mmsi); // legacy key
-      fetch('/api/vessel/'+mmsi).then(r=>r.json()).then(d=>{
-        if(d.lat) { alert('Tracking '+( d.name||mmsi)+' at '+d.lat+', '+d.lon); location.reload(); }
-        else alert('No position data for MMSI '+mmsi);
-      });
+      // Saved on the server, so the ship stays on this order on every device.
+      // (It used to be kept in this browser only, and nothing read it back.)
+      fetch('/api/vessel-detect/'+orderHash+'?leg='+encodeURIComponent(leg),
+            {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mmsi: mmsi})})
+        .then(r=>r.json()).then(d=>{
+          if(d.lat) { alert('Tracking '+(d.name||mmsi)); location.reload(); }
+          else alert(d.message || 'Could not find that ship.');
+        }).catch(function(){ alert('Could not look up that ship. Try again.'); });
       return;
     }
     // Use date-based detection
@@ -3075,8 +2782,8 @@ TRACKER_PAGE = BASE + """
       if (vesselPulse) map.removeLayer(vesselPulse);
       // Rotation: AIS course (0-360°). Default 0 if missing.
       var rot = (course != null && course !== '' && course !== 0) ? course : 0;
-      // Stale check: position > 3h old fades the icon
-      var isStale = ageMin != null && ageMin > 180;
+      // Free positions are always at least 14h old, so only fade after 36h
+      var isStale = ageMin != null && ageMin > 2160;
       var iconColor = isStale ? '#888' : '#e5001a';
       var glowOpacity = isStale ? '0.25' : '0.75';
       // SVG ship icon, rotates with course
@@ -3403,7 +3110,7 @@ TRACKER_PAGE = BASE + """
         else                                  daysRemaining += 1;
       }
       // Uncertainty window — calibrated from real observed variance:
-      //  • MST ETA precision: ±1d (K-Line publishes tight schedules, we anchor on it)
+      //  • ETA precision: ±1d (K-Line publishes tight schedules, we anchor on it)
       //  • Detour port dwell (e.g. Derince): ±1d (Bishu prior voyage: 1.0d dwell)
       //  • Sailing leg variance per ocean segment: ±1.5d (Suez/Gibraltar queues, weather)
       //  • Each Baltic feeder hub: ±1.5d (feeders run 2-3×/week, wait varies)
@@ -3417,7 +3124,7 @@ TRACKER_PAGE = BASE + """
       else if(daysRemaining > 15) uncertainty = 4;  // in European feeder phase
       else if(daysRemaining > 7)  uncertainty = 3;  // close — final feeders only
       else                         uncertainty = 2;  // truck/final week
-      // Detour adds modest variance (multi-port schedule risk), but MST anchor
+      // Detour adds modest variance (multi-port schedule risk), but the ETA anchor
       // already captures most of it. Only add +1 day.
       if(detourActive) uncertainty += 1;
       // ────────── END DETOUR ──────────
@@ -3704,13 +3411,12 @@ TRACKER_PAGE = BASE + """
                 // Show the carrier-unknown prompt so user can correct the date or enter MMSI.
                 var prompt = document.getElementById('vessel-date-prompt');
                 if(prompt) prompt.style.display = 'block';
-                // Only ALSO show the "records expire after ~20 days" explanation
-                // if that's actually a plausible reason for the failure — i.e.
-                // we're past that window. This only ever runs on the FAILURE
+                // Only ALSO explain that the ship log is too young if that is a
+                // plausible reason for the failure. This only ever runs on the FAILURE
                 // path now, never just because the order happens to be old
                 // (a successful, live detection hides/skips this entirely —
                 // see loadVessel()).
-                if((window.daysSinceFactoryDeparture||0) > 20){
+                if(window.sailedBeforeShipLog){
                   var mstW = document.getElementById('mst-limit-warning');
                   if(mstW) mstW.style.display = 'block';
                 }
@@ -4170,93 +3876,9 @@ document.querySelectorAll('.utc-time').forEach(function(el) {
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
-# ── Scraper role ──────────────────────────────────────────────────────────────
-
-@app.before_request
-def scraper_role_lockdown():
-    """In scraper mode, serve the internal API and nothing else.
-
-    The scraper image is the same image as the web app, so every user-facing
-    route technically exists in it. None of them should ever answer: this
-    container has no database and no business rendering pages. Refusing
-    everything but /internal/* keeps that true even if the container is
-    accidentally published or reachable from somewhere unexpected.
-    """
-    if ROLE != "scraper":
-        return None
-    if request.path == "/healthz" or request.path.startswith("/internal/"):
-        return None
-    return jsonify(error="not_available", role="scraper"), 404
-
-
 @app.route("/healthz")
 def healthz():
-    return jsonify(status="ok", role=ROLE)
-
-
-@app.route("/internal/detect", methods=["POST"])
-def internal_detect():
-    """Run the browser scraper on behalf of the web container.
-
-    Deliberately dumb: it takes the detector's positional arguments, validates
-    them, runs it, and returns the raw JSON. No database access and no knowledge
-    of orders — if this container is compromised there is nothing here worth
-    stealing beyond the MyShipTracking session it already holds.
-    """
-    if ROLE != "scraper":
-        return jsonify(error="not_a_scraper"), 404
-    # constant-time compare so a wrong token cannot be discovered by timing
-    supplied = request.headers.get("X-Scraper-Token", "")
-    if not SCRAPER_TOKEN or not hmac.compare_digest(supplied, SCRAPER_TOKEN):
-        return jsonify(error="forbidden"), 403
-
-    body = request.get_json(silent=True) or {}
-    argv = body.get("argv")
-    # Positional contract with detect_vessel.js:
-    #   0 date | 1 mmsi | 2 leg | 3 dest_country | 4 hub_port | 5 window_end | 6 next_hub
-    # Keep this bound in step when adding arguments — it was left at 5 when
-    # window_end was introduced, so every real request was rejected as
-    # "bad argv" before it reached the browser.
-    ARGV_MAX = 7
-    if not isinstance(argv, list) or not (2 <= len(argv) <= ARGV_MAX):
-        return jsonify(error="bad argv",
-                       detail=f"expected 2..{ARGV_MAX} elements, got "
-                              f"{len(argv) if isinstance(argv, list) else type(argv).__name__}"), 400
-    argv = ["" if a is None else str(a) for a in argv]
-
-    # Re-validate here rather than trusting the caller. The web container already
-    # checks these at its own boundary, but a service that runs a browser on
-    # request should never depend on someone else having sanitised its input.
-    date_or_dummy, mmsi = argv[0], argv[1]
-    if date_or_dummy != "dummy":
-        try:
-            datetime.strptime(date_or_dummy, "%Y-%m-%d")
-        except ValueError:
-            return jsonify(error="bad date"), 400
-    if mmsi and not (mmsi.isdigit() and len(mmsi) <= 15):
-        return jsonify(error="bad mmsi"), 400
-    if len(argv) >= 3 and argv[2] and argv[2] not in VALID_LEGS:
-        return jsonify(error="bad leg"), 400
-    if len(argv) >= 6 and argv[5]:
-        try:
-            datetime.strptime(argv[5], "%Y-%m-%d")
-        except ValueError:
-            return jsonify(error="bad window_end"), 400
-    for extra in argv[3:]:
-        if len(extra) > 64 or not all(c.isalnum() or c in " -_." for c in extra):
-            return jsonify(error="bad argument"), 400
-
-    timeout = 60 if date_or_dummy == "dummy" else 120
-    # Never let an exception here become Flask's HTML 500 page: the caller parses
-    # JSON, so an HTML body is doubly useless — it fails to parse AND carries no
-    # diagnosis. Return structured JSON and put the detail in the log.
-    try:
-        return jsonify(result=_detect_local(argv, timeout))
-    except Exception as e:
-        import traceback
-        print(f"[internal_detect] unhandled: {type(e).__name__}: {e}", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        return jsonify(error="detector_failed", detail=f"{type(e).__name__}: {e}"), 500
+    return jsonify(status="ok")
 
 
 @app.route("/vendor/leaflet/<path:filename>")
@@ -4393,8 +4015,8 @@ def index():
             #
             # SECURITY: this used to pass --username/--password as argv, which
             # puts every user's My Toyota password into /proc/<pid>/cmdline —
-            # world-readable inside the container, including by the headless
-            # Chromium the vessel scraper runs. toyota.py has no env/stdin option
+            # world-readable inside the container, including by the any
+            # other process. toyota.py has no env/stdin option
             # for credentials, so we invoke its importable main() through a tiny
             # wrapper and hand the values over in the environment instead
             # (/proc/<pid>/environ is readable only by the owning user and root).
@@ -4953,7 +4575,7 @@ def enrich_with_route(db, resp, order_hash, leg):
     voyage progress as a day-based ratio: elapsed / total days (departure → AIS ETA).
 
     Also re-attach persisted `alternates` when the caller has not already set
-    them. The scraper computes runners-up on every fresh detection, but the
+    them. Detection finds runners-up on every fresh detection, but the
     cached read paths above return only the winner — so the "or Seine Highway"
     line vanished on every load after the first until this was added.
     """
@@ -4978,8 +4600,7 @@ def _known_order_hash(order_hash):
 
     Without this any string was accepted: an anonymous GET could write
     vessel_overrides rows for made-up hashes, and for feeder legs an unknown
-    hash fell back to today's date and launched Chromium — enough to keep both
-    scraper slots busy for everyone.
+    hash fell back to today's date.
     """
     if len(order_hash) != 16 or any(c not in "0123456789abcdef" for c in order_hash):
         return False
@@ -5004,10 +4625,8 @@ def api_vessel_detect(order_hash):
     mmsi_override        = body.get('mmsi')
     leg_override         = request.args.get('leg', 'nagoya')
 
-    # Validate at the boundary. All three are forwarded to detect_vessel.js and
-    # end up inside scraper URLs; detect_vessel.js allowlists them again on its
-    # side, but rejecting junk here means it never reaches the scraper at all and
-    # never gets written into vessel_overrides.
+    # Validate at the boundary, so junk never reaches the ship log or gets
+    # written into vessel_overrides.
     if leg_override not in VALID_LEGS:
         return jsonify(error="invalid leg"), 400
     if depart_date_override:
@@ -5019,6 +4638,10 @@ def api_vessel_detect(order_hash):
         mmsi_override = str(mmsi_override).strip()
         if not (mmsi_override.isdigit() and len(mmsi_override) <= 15):
             return jsonify(error="invalid mmsi"), 400
+
+        if not get_vessel_position(mmsi_override, None, lookup=True):
+            return jsonify(error="unknown ship",
+                           message="No position for this MMSI, or it is not a car carrier."), 404
 
     # If user provided a date or MMSI, save it to vessel_overrides
     if depart_date_override or mmsi_override:
@@ -5050,7 +4673,7 @@ def api_vessel_detect(order_hash):
 
     # If user set MMSI manually, use it directly
     if override and override['mmsi'] and not depart_date_override:
-        pos = get_vessel_position(override['mmsi'], order_dest_country)
+        pos = get_vessel_position(override['mmsi'], order_dest_country, lookup=True)
         if pos:
             return jsonify(enrich_with_route(db, {**pos, "source": "user_override", "leg": leg_override}, order_hash, leg_override))
         # Position lookup returned None — likely wrong-continent reject.
@@ -5140,7 +4763,7 @@ def api_vessel_detect(order_hash):
                             "verified": cached["vessel_mmsi"] in TOYOTA_CARRIERS,
                         }, order_hash, leg_override))
                 # Position stale — refresh position only, keep vessel identity
-                pos = get_vessel_position(mmsi, order_dest_country)
+                pos = get_vessel_position(mmsi, order_dest_country, lookup=True)
                 if pos:
                     _cache_vessel(db, order_hash, pos, leg=leg_override)
                     return jsonify(enrich_with_route(db, {**pos, "cached": False, "leg": leg_override,
@@ -5206,16 +4829,14 @@ def api_vessel_detect(order_hash):
             AND sd.date_entered IS NOT NULL
         """, (order_hash,)).fetchone()
         # leftTheFactory is the NAGOYA anchor and only that. Using it for a feeder
-        # leg asks MyShipTracking for departures around the day the car left
-        # Japan — months earlier — and MST only retains ~20 days, so the port
-        # listing comes back completely empty ("0 matches from 0 total").
+        # leg would search around the day the car left Japan, weeks too early.
         # A feeder leg must anchor on the hub, so it skips this branch entirely.
         if row and leg_override in ('nagoya', 'yokkaichi', 'hiroshima'):
             left_factory_date = row["date_entered"]
         elif leg_override != 'nagoya':
             # For feeder legs (zeebrugge/malmo/etc.) we need the date the car
             # left that specific hub — NOT today's date (which would make the
-            # scraper search the wrong departure window).
+            # search cover the wrong days).
             # Best source: the timestamp of the first check where that hub's
             # delivery step appeared as 'visited' or 'current' in deliveries_json.
             # This is the earliest date we know the car was at this hub.
@@ -5344,7 +4965,7 @@ def api_vessel_detect(order_hash):
     dest_country = dest_row["dest_country"] if dest_row else ""
 
     # Fetch intermediate hub port (Sagunto/Zeebrugge/etc.) from last known deliveries
-    # so detect_vessel.js can discriminate Med sub-rotation (France via Sagunto vs Zeebrugge)
+    # so detection can discriminate Med sub-rotation (France via Sagunto vs Zeebrugge)
     hub_port = ""
     hub_row = db.execute(
         "SELECT deliveries_json FROM checks WHERE order_hash=? AND deliveries_json IS NOT NULL "
@@ -5416,7 +5037,7 @@ def api_vessel_detect(order_hash):
 
     bv = 1 if vessel.get('berth_verified') else 0
     # Persist runners-up alongside the winner. Without this, alternates are
-    # computed by the scraper but discarded on write, so the cached read path
+    # found by detection but discarded on write, so the cached read path
     # returned "winner only" and the "or Seine Highway" line never appeared
     # after the first load.
     alt_json = json.dumps(vessel.get('alternates') or [])
@@ -5544,29 +5165,8 @@ def stats():
     pct = int(d["delayed"] / d["total"] * 100) if d["total"] else 0
     return render_template_string(STATS_PAGE, pct_delayed=pct, request=request, **d)
 
-def _startup_checks():
-    """Fail loudly on a misconfigured split deployment rather than silently
-    falling back to the old single-container behaviour, which would put Chromium
-    back in the web container without anyone noticing."""
-    if ROLE == "scraper":
-        if not SCRAPER_TOKEN:
-            sys.exit("FATAL: ROLE=scraper requires SCRAPER_TOKEN")
-        if not MST_EMAIL or not MST_PASSWORD:
-            print("WARNING: scraper has no MST credentials — detection will return nothing",
-                  file=sys.stderr)
-        if os.environ.get("DB_PATH"):
-            print("WARNING: DB_PATH is set on the scraper. It has no need for the "
-                  "database; unset it so a compromise cannot reach one.", file=sys.stderr)
-    else:
-        if SCRAPER_URL and not SCRAPER_TOKEN:
-            sys.exit("FATAL: SCRAPER_URL is set but SCRAPER_TOKEN is empty")
-        if not SCRAPER_URL:
-            print("NOTE: SCRAPER_URL unset — running the browser in this container "
-                  "(single-container mode).", file=sys.stderr)
-    print(f"[startup] role={ROLE} scraper={'remote' if (SCRAPER_URL and ROLE=='web') else 'local'}",
-          file=sys.stderr)
-
-
 if __name__ == "__main__":
-    _startup_checks()
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    if os.environ.get("SHIP_LOG", "1") == "1":
+        ship_log.start(DB_PATH)
     app.run(host="0.0.0.0", port=8080)

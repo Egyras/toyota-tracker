@@ -180,10 +180,6 @@ def test_pages():
     r = c.post("/", data={"username": "", "password": "", "csrf_token": token})
     assert r.status_code == 200 and b"Too many login" not in r.data
 
-    web.ROLE = "scraper"
-    assert c.get("/ev").status_code == 404
-    web.ROLE = "web"
-
 
 if __name__ == "__main__":
     for n, fn in list(globals().items()):
