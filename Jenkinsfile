@@ -8,6 +8,9 @@ pipeline {
 
     triggers {
         pollSCM('* * * * *')
+        // Monday morning: rebuild with the newest base image and system packages, even
+        // if the code has not changed. Monday, because OS_WEEK below changes then.
+        cron('H 4 * * 1')
     }
 
     stages {
