@@ -29,7 +29,8 @@ pipeline {
         stage('Build image') {
             steps {
                 sh """
-                    docker build \
+                    docker build --pull \
+                        --build-arg OS_WEEK=\$(date +%G-%V) \
                         -t ${IMAGE}:${TAG} \
                         -t ${IMAGE}:build-${env.BUILD_NUMBER} \
                         .

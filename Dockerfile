@@ -2,8 +2,16 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# System deps for Playwright Chromium
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Jenkins passes the current week, so the system packages below are installed
+# afresh at least once a week. Without it Docker reuses this layer for months
+# and the image keeps security holes Debian has already fixed.
+ARG OS_WEEK=none
+
+# System deps for Playwright Chromium. The upgrade also patches packages that
+# come with the base image.
+RUN echo "System packages for week ${OS_WEEK}" \
+    && apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     git curl nodejs npm \
     libnspr4 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
     libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
